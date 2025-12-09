@@ -23,7 +23,10 @@
 #include "esp_netif.h"//--MCO
 #include "esp_wifi.h"//--MCO//
 #include "esp_http_client.h"//--MCO
+#include "chatlog.h"//MCO
 
+// Forward declaration for chatlog_add (C++)
+void chatlog_add(const char* role, const char* text);
 
 
 #define TAG "Application"
@@ -493,14 +496,19 @@ void Application::Start() {
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
-                auto text = cJSON_GetObjectItem(root, "text");
-                if (cJSON_IsString(text)) {
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([this, display, message = std::string(text->valuestring)]() {
-                        display->SetChatMessage("assistant", message.c_str());
-                    });
-                }
-            }
+				auto text = cJSON_GetObjectItem(root, "text");
+				if (cJSON_IsString(text)) {
+					ESP_LOGI(TAG, "<< %s", text->valuestring);
+
+					// PATCH 2B: thêm ở đây — không đụng lambda
+					chatlog_add("assistant", text->valuestring);
+
+					Schedule([this, display, message = std::string(text->valuestring)]() {
+						display->SetChatMessage("assistant", message.c_str());
+					});
+				}
+			}
+
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
@@ -1028,12 +1036,13 @@ void Application::PlaySound(const std::string_view& sound) {
 
 
 
-
-// ===== Web UI HTTP Server =====
 #include "esp_http_server.h"
 #include "cJSON.h"
+#include "chatlog.h"    // ⭐ include chatlog
 
-// Trang gốc: hiển thị WebUI với 3 tab, giữ nguyên form nhập lệnh trong tab Chat
+// ====================
+// Web UI HTML + JS
+// ====================
 static esp_err_t root_get_handler(httpd_req_t *req) {
     const char* resp_str =
         "<!DOCTYPE html><html><head><style>"
@@ -1050,21 +1059,20 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
         "<button onclick=\"openTab(event,'Settings')\">Settings</button>"
         "</div>"
 
-        // Tab Chat: giữ nguyên form nhập lệnh và nút Send
         "<div id='Chat' class='tabcontent'>"
         "<h3>Chat Box</h3>"
-        "<input type=\"text\" id=\"cmd\" placeholder=\"Nhập lệnh hoặc tên bài...\" style=\"width:300px;\">"
+        "<div id='chat_window' style=\"width:90%;height:300px;margin:auto;padding:10px;overflow-y:auto;background:#000;border-radius:10px;text-align:left;border:1px solid #333;\"></div>"
+        "<br>"
+        "<input type='text' id='cmd' placeholder='Nhập lệnh hoặc tên bài...' style='width:300px;'>"
         "<button onclick=\"sendCommand()\">Send</button>"
         "<p>Ghi chú: Nhập tiếng Việt hoặc tiếng Anh giống như bạn nói.</p>"
         "</div>"
 
-        // Tab Music placeholder
         "<div id='Music' class='tabcontent'>"
         "<h3>Music Control</h3>"
         "<p>Khung điều khiển nhạc sẽ hiển thị ở đây...</p>"
         "</div>"
 
-        // Tab Settings placeholder
         "<div id='Settings' class='tabcontent'>"
         "<h3>Settings</h3>"
         "<p>Khung cấu hình sẽ hiển thị ở đây...</p>"
@@ -1075,9 +1083,8 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
         "var i,tabcontent=document.getElementsByClassName('tabcontent');"
         "for(i=0;i<tabcontent.length;i++){tabcontent[i].style.display='none';}"
         "document.getElementById(tabName).style.display='block';}"
-        // Mở mặc định tab Chat khi load
         "document.addEventListener('DOMContentLoaded',()=>openTab(null,'Chat'));"
-        // Giữ nguyên hàm sendCommand như code cũ
+
         "function sendCommand(){"
         "  const text=document.getElementById('cmd').value;"
         "  fetch('/command',{"
@@ -1085,58 +1092,89 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
         "    headers:{'Content-Type':'application/json'},"
         "    body: JSON.stringify({ text: text })"
         "  }).then(res=>console.log('Sent:',text));"
+        "  chatlog_add_local('user', text);"
         "}"
+
+        "function loadChatLog(){"
+		"  fetch('/chatlog')"
+		"    .then(function(res){ return res.json(); })"
+		"    .then(function(data){"
+		"      var win = document.getElementById('chat_window');"
+		"      win.innerHTML = '';"
+		"      data.forEach(function(item){"
+		"        win.innerHTML += '<div style=\"margin:5px 0;\">' +"
+		"                         '<b style=\"color:' + (item.role === 'user' ? '#00ffcc' : '#ffcc00') + '\">' +"
+		"                         item.role + ':</b> <span>' + item.text + '</span></div>';"
+		"      });"
+		"      win.scrollTop = win.scrollHeight;"
+		"    });"
+		"}"
+		"setInterval(loadChatLog,1000);"
+
         "</script></body></html>";
+
     httpd_resp_send(req, resp_str, strlen(resp_str));
     return ESP_OK;
 }
 
-// Handler cho /command: giữ nguyên logic cũ
+// ====================
+// WebUI chatlog handler
+// ====================
+static esp_err_t chatlog_handler(httpd_req_t *req) {
+    cJSON* log = chatlog_export();
+    char* str = cJSON_PrintUnformatted(log);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, str, strlen(str));
+    cJSON_free(str);
+    cJSON_Delete(log);
+    return ESP_OK;
+}
+
+// ====================
+// WebUI command handler
+// ====================
 static esp_err_t command_handler(httpd_req_t *req) {
     char buf[512];
     int ret = httpd_req_recv(req, buf, sizeof(buf));
     if (ret <= 0) {
-        ESP_LOGW("WebUI", "No body received");
         httpd_resp_send(req, "Bad Request", 11);
         return ESP_FAIL;
     }
     buf[ret] = '\0';
 
-    cJSON *root = cJSON_Parse(buf);
-    if (!root) {
-        ESP_LOGW("WebUI", "Invalid JSON");
-        httpd_resp_send(req, "Bad JSON", 8);
-        return ESP_FAIL;
-    }
-
-    cJSON *text_json = cJSON_GetObjectItem(root, "text");
+    cJSON* root = cJSON_Parse(buf);
+    if (!root) { httpd_resp_send(req,"Bad JSON",8); return ESP_FAIL; }
+    cJSON* text_json = cJSON_GetObjectItem(root,"text");
     if (cJSON_IsString(text_json)) {
         const char* text = text_json->valuestring;
-        ESP_LOGI("WebUI", "Command text received: %s", text);
+		
+	
 
-        // Gọi pipeline chung với voice
         Application::GetInstance().WakeWordInvoke(std::string(text));
-    } else {
-        ESP_LOGW("WebUI", "No 'text' field in JSON");
-    }
 
+        // ⭐ call chatlog_add
+        chatlog_add("user", text);
+    }
     cJSON_Delete(root);
-    httpd_resp_send(req, "OK", 2);
+    httpd_resp_send(req,"OK",2);
     return ESP_OK;
 }
 
-// Khởi động webserver: giữ nguyên
+// ====================
+// Khởi động webserver
+// ====================
 void Application::start_webserver() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     httpd_handle_t server = NULL;
-    if (httpd_start(&server, &config) == ESP_OK) {
+    if (httpd_start(&server,&config) == ESP_OK) {
+
         httpd_uri_t root_uri = {
             .uri = "/",
             .method = HTTP_GET,
             .handler = root_get_handler,
             .user_ctx = NULL
         };
-        httpd_register_uri_handler(server, &root_uri);
+        httpd_register_uri_handler(server,&root_uri);
 
         httpd_uri_t cmd_uri = {
             .uri = "/command",
@@ -1144,11 +1182,20 @@ void Application::start_webserver() {
             .handler = command_handler,
             .user_ctx = NULL
         };
-        httpd_register_uri_handler(server, &cmd_uri);
+        httpd_register_uri_handler(server,&cmd_uri);
 
-        ESP_LOGI("WebUI", "HTTP server started (root=/, command=/command)");
+        httpd_uri_t chatlog_uri = {
+            .uri = "/chatlog",
+            .method = HTTP_GET,
+            .handler = chatlog_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(server,&chatlog_uri);
+
+        ESP_LOGI("WebUI","HTTP server started (root=/, command=/command, chatlog=/chatlog)");
     }
 }
+
 
 // /// ===== Web UI HTTP Server =====
 // #include "esp_http_server.h"
